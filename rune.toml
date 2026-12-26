@@ -1,0 +1,11 @@
+[dev]
+patch = []
+features = []
+bin = "neutrino"
+
+[bundle]
+name = "Neutrino"
+id = "dev.neutrino.launcher"
+icon = "assets/icon.png"
+min_macos = "26.0"
+category = "public.app-category.developer-tools"
