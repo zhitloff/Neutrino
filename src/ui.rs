@@ -461,7 +461,7 @@ fn hero(s: &State, t: Theme) -> El {
             "Загрузка",
             t.accent,
             "Догружаем веса модели…",
-            "Недостающие файлы скачиваются с Hugging Face, затем сервер запустится сам.",
+            "Недостающие файлы скачиваются с Hugging Face; после загрузки нажмите «Запустить сервис».",
         ),
         Service::Stopping => (
             "Остановка",
@@ -1207,7 +1207,11 @@ fn setup_content(s: &State, t: Theme) -> El {
         .fill(t.control_track)
         .border(1.0, t.card_border)
         .border_layout();
-    for (index, stage) in Stage::ALL.into_iter().enumerate() {
+    for (index, stage) in Stage::ALL
+        .into_iter()
+        .filter(|stage| *stage != Stage::Launch)
+        .enumerate()
+    {
         if index > 0 {
             stages = stages.child(el().w_full().h(1.0).fill(t.separator));
         }
@@ -1226,7 +1230,7 @@ fn setup_content(s: &State, t: Theme) -> El {
         .child(text("Подготовка Neutrino-2".to_string()).font(HERO).color(t.text))
         .child(
             text(
-                "Скачаем всё необходимое для локальной работы модели: среду Python, пакет fermion-research и веса Neutrino-2. Понадобится около 6 ГБ на диске."
+                "Вот что нужно скачать для локальной работы модели: среду Python, пакет fermion-research и веса Neutrino-2. Понадобится около 6 ГБ на диске. Сервер запустится только после нажатия «Запустить сервис»."
                     .to_string(),
             )
             .font(SMALL)
@@ -1241,12 +1245,9 @@ fn setup_content(s: &State, t: Theme) -> El {
 
     let running = s.setup_active;
     let downloading = matches!(s.service, Service::Starting { downloading: true });
-    let deps_stage_running = s.stages[Stage::Runtime.index()].status == StageStatus::Running
-        || s.stages[Stage::Package.index()].status == StageStatus::Running;
-
     let (hint, action) = if running && downloading {
         (
-            "Загрузку можно приостановить и запустить позже — при следующем запуске установка начнётся автоматически.",
+            "Загрузку можно приостановить и продолжить позже кнопкой «Скачать».",
             button_tx(
                 t,
                 ButtonKind::Secondary,
@@ -1260,10 +1261,8 @@ fn setup_content(s: &State, t: Theme) -> El {
         (
             if matches!(s.service, Service::Stopping) {
                 "Останавливаем загрузку…"
-            } else if deps_stage_running {
-                "Устанавливаем компоненты — это может занять минуту. Не закрывайте приложение."
             } else {
-                "Запускаем сервер — ещё несколько секунд."
+                "Устанавливаем компоненты — это может занять минуту. Не закрывайте приложение."
             },
             button_element(
                 t,
@@ -1278,7 +1277,7 @@ fn setup_content(s: &State, t: Theme) -> El {
         )
     } else if matches!(s.service, Service::Failed(_)) {
         (
-            "Установка прервалась. Проверьте подключение к интернету и попробуйте ещё раз.",
+            "Загрузка прервалась. Проверьте подключение к интернету и попробуйте ещё раз.",
             button_tx(
                 t,
                 ButtonKind::Primary,
@@ -1290,15 +1289,17 @@ fn setup_content(s: &State, t: Theme) -> El {
         )
     } else {
         (
-            "Всё хранится в папке приложения и не меняет системный Python.",
+            if s.weights_ready && !s.deps_installed {
+                "Осталось установить окружение — сервер запустится только по кнопке «Запустить сервис»."
+            } else if s.deps_installed {
+                "Осталось скачать веса модели — сервер запустится только по кнопке «Запустить сервис»."
+            } else {
+                "Всё хранится в папке приложения и не меняет системный Python. Сервер запустится только по кнопке «Запустить сервис»."
+            },
             button_tx(
                 t,
                 ButtonKind::Primary,
-                if s.deps_installed {
-                    "Продолжить установку"
-                } else {
-                    "Установить"
-                },
+                "Скачать",
                 true,
                 |s: &mut State, tx: &mut Tx| s.request_setup(tx),
             )

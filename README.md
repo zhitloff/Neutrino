@@ -12,13 +12,16 @@ OpenAI-совместимый сервер `fermion serve neutrino-2`).
 
 ## Что умеет
 
-- **Первый запуск «под ключ».** Само скачивает и ставит всё необходимое:
+- **Первый запуск «под ключ».** При первом запуске показывает, что предстоит скачать
+  (среда выполнения, пакет `fermion-research`, веса модели), и кнопку «Скачать» — без неё
+  загрузка не начинается:
   1. менеджер пакетов `uv` (с GitHub) и Python 3.12;
   2. пакет `fermion-research` в изолированное окружение;
   3. веса модели (`neutrino-2-mac.weights`, 4,84 ГБ) и draft-голову (131 МБ) с Hugging Face;
-  4. запускает сервер и показывает прогресс загрузки (ГБ, %, МБ/с, оставшееся время).
-  Загрузку можно приостановить; при следующем запуске приложения (или по кнопке
-  «Продолжить установку») она начнётся автоматически, а незавершённые части будут очищены.
+  4. показывает прогресс загрузки (ГБ, %, МБ/с, оставшееся время).
+  После загрузки сервер не запускается — его запуск только по кнопке «Запустить сервис».
+  Загрузку можно приостановить; продолжить можно кнопкой «Скачать» — незавершённые части
+  будут очищены.
 - **Управление сервисом.** Кнопки «Запустить сервис» / «Остановить сервер». При выходе из
   приложения сервер аккуратно останавливается (SIGTERM). Если сервер остался висеть от прошлого
   запуска, приложение его находит и умеет остановить.
@@ -48,12 +51,13 @@ cargo run --release          # обычный запуск приложения
 cargo test                   # модульные + UI-тесты (headless)
 ```
 
-Первый запуск занимает несколько минут: скачиваются `uv`, Python 3.12, `fermion-research` и веса
-Neutrino-2. По завершении сервер запускается автоматически.
+Первый запуск занимает несколько минут: по кнопке «Скачать» скачиваются `uv`, Python 3.12,
+`fermion-research` и веса Neutrino-2. По завершении сервер сам не запускается — нажмите
+«Запустить сервис».
 
 ### Дистрибутив macOS (DMG)
 
-Готовый образ лежит в `dist/Neutrino-0.1.1-macos-aarch64.dmg` (Apple Silicon, macOS 26+).
+Готовый образ лежит в `dist/Neutrino-0.2.0-macos-aarch64.dmg` (Apple Silicon, macOS 26+).
 Внутри — `Neutrino.app` с иконкой, `Info.plist` и ad-hoc подписью, а рядом ярлык папки
 **Applications** (`/Applications`): откройте DMG и перетащите `Neutrino.app` на этот ярлык.
 Окно DMG уже размечено (приложение слева, Applications справа). Так как сертификат Developer ID
@@ -64,7 +68,7 @@ Neutrino-2. По завершении сервер запускается авт
 
 ```sh
 rune bundle --format app     # → target/bundle/Neutrino.app (настройки в rune.toml)
-scripts/make-dmg.sh          # → dist/Neutrino-0.1.1-macos-aarch64.dmg
+scripts/make-dmg.sh          # → dist/Neutrino-0.2.0-macos-aarch64.dmg
 scripts/make-dmg.sh --rebuild  # то же самое, но сначала пересобрать бинарник и .app
 ```
 
@@ -112,7 +116,7 @@ Fermion Studio UI доступен в браузере по адресу `http:/
 
 ```sh
 # готовые сцены: stopped, stopped-light, running, running-light, starting, stopping,
-#               failed, setup, installing, setup-error
+#               failed, first-run, setup, installing, setup-error
 NEUTRINO_DATA_DIR=/tmp/neutrino-demo ./target/debug/neutrino --scene running --snap running.png --scale 2
 ./target/debug/neutrino --list-scenes
 ```

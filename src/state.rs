@@ -170,7 +170,7 @@ impl State {
             return;
         }
         self.started = true;
-        self.backend.send(Command::Bootstrap { auto_setup: true });
+        self.backend.send(Command::Bootstrap);
     }
 
     pub fn request_setup(&mut self, tx: &mut Tx) {
@@ -195,14 +195,10 @@ impl State {
         if self.weights_ready {
             self.stages[Stage::Weights.index()].status = StageStatus::Done;
             self.stages[Stage::Weights.index()].detail = "Веса уже на диске".into();
-            self.stages[Stage::Launch.index()].status = StageStatus::Running;
-            self.stages[Stage::Launch.index()].detail = "Загрузка модели в память…".into();
         }
         self.reset_speed();
-        self.backend.send(Command::Setup {
-            config: self.config.clone(),
-        });
-        tx.announce("Установка запущена", LiveRegion::Polite);
+        self.backend.send(Command::Setup);
+        tx.announce("Загрузка запущена", LiveRegion::Polite);
     }
 
     pub fn request_start(&mut self, tx: &mut Tx) {
@@ -363,9 +359,6 @@ impl State {
                     }
                 }
                 self.installed = deps && weights;
-                if !self.installed {
-                    self.setup_active = true;
-                }
             }
             Event::Stage {
                 stage,
@@ -451,10 +444,10 @@ impl State {
             }
             Event::ServiceStopped => {
                 self.service = Service::Stopped;
+                self.setup_active = false;
                 self.benchmarking = false;
                 self.bench_pending = None;
                 if !self.installed {
-                    self.setup_active = false;
                     let w = &mut self.stages[Stage::Weights.index()];
                     if w.status == StageStatus::Running {
                         w.status = StageStatus::Pending;
@@ -466,6 +459,32 @@ impl State {
                         l.detail.clear();
                     }
                 }
+            }
+            Event::SetupFinished => {
+                self.installed = true;
+                self.deps_installed = true;
+                self.weights_ready = true;
+                self.setup_active = false;
+                self.service = Service::Stopped;
+                self.benchmarking = false;
+                self.bench_pending = None;
+                if let Some(total) = self.model_total {
+                    self.model_bytes = total;
+                }
+                for stage in Stage::ALL {
+                    let info = &mut self.stages[stage.index()];
+                    info.status = StageStatus::Done;
+                    info.detail.clear();
+                }
+                self.stages[Stage::Runtime.index()].detail = "uv и Python 3.12 готовы".into();
+                self.stages[Stage::Package.index()].detail = "fermion-research установлен".into();
+                self.stages[Stage::Weights.index()].detail = "Веса загружены".into();
+                self.stages[Stage::Launch.index()].status = StageStatus::Pending;
+                self.show_toast(
+                    "Загрузка завершена — нажмите «Запустить сервис»",
+                    now,
+                    tx,
+                );
             }
             Event::ServiceFailed(message) => {
                 self.service = Service::Failed(message.clone());

@@ -73,11 +73,12 @@ pub struct BenchmarkOk {
 
 #[derive(Debug)]
 pub enum Command {
-    /// Inspect the installation, detect an already running server, and on first launch
-    /// (or after an interrupted install) start installing everything automatically.
-    Bootstrap { auto_setup: bool },
-    /// Install missing components and start the server; downloads weights when missing.
-    Setup { config: Config },
+    /// Inspect the installation and detect an already running server.
+    /// Never downloads anything: the user starts setup with the «Скачать» button.
+    Bootstrap,
+    /// Download and install missing components (environment, package, weights).
+    /// Does not start the server.
+    Setup,
     Start { config: Config },
     Stop,
     Benchmark { port: u16 },
@@ -110,6 +111,8 @@ pub enum Event {
     },
     ServiceStopping,
     ServiceStopped,
+    /// Components downloaded and installed; the server is still stopped.
+    SetupFinished,
     ServiceFailed(String),
     Speed(SpeedSample),
     BenchmarkDone(Result<BenchmarkOk, String>),

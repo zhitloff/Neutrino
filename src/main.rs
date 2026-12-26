@@ -121,6 +121,15 @@ fn scene_failed(s: &mut State) {
     ];
 }
 
+fn scene_first_run(s: &mut State) {
+    s.installed = false;
+    s.deps_installed = false;
+    s.weights_ready = false;
+    s.setup_active = false;
+    s.service = Service::Stopped;
+    s.model_total = paths::model_total_bytes();
+}
+
 fn scene_installing(s: &mut State) {
     s.installed = false;
     s.deps_installed = false;
@@ -187,6 +196,7 @@ fn main() {
             ("starting", scene_starting),
             ("stopping", scene_stopping),
             ("failed", scene_failed),
+            ("first-run", scene_first_run),
             ("setup", scene_setup),
             ("installing", scene_installing),
             ("setup-error", scene_setup_error),
@@ -480,7 +490,50 @@ mod tests {
         assert_eq!(rt.state.service, Service::Stopped);
         assert_eq!(rt.state.stages[Stage::Weights.index()].status, StageStatus::Pending);
         rt.frame(0.0);
-        rt.find_by_role("button", "Продолжить установку").expect("resume button");
+        rt.find_by_role("button", "Скачать").expect("download button");
+    }
+
+    #[test]
+    fn first_launch_shows_download_list_and_button_without_downloading() {
+        let s = State::with_paths(temp_paths("first-launch"));
+        let mut rt = runtime_with(s);
+        rt.update(|s, tx| {
+            s.apply_event(
+                Event::InstallChecked {
+                    deps: false,
+                    weights: false,
+                    bytes: 0,
+                },
+                0.0,
+                tx,
+            );
+            s.apply_event(Event::ServiceStopped, 0.1, tx);
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.installed);
+        assert!(!rt.state.setup_active);
+        assert_eq!(rt.state.service, Service::Stopped);
+        rt.find_by_role("button", "Скачать").expect("download button");
+        rt.find("stage-0").expect("runtime stage row");
+        rt.find("stage-1").expect("package stage row");
+        rt.find("stage-2").expect("weights stage row");
+        assert!(rt.find_by_role("button", "Приостановить загрузку").is_err());
+    }
+
+    #[test]
+    fn finished_download_stays_stopped_and_offers_launch() {
+        let mut s = State::with_paths(temp_paths("download-done"));
+        scene_setup(&mut s);
+        let mut rt = runtime_with(s);
+        rt.update(|s, tx| {
+            s.apply_event(Event::SetupFinished, 1.0, tx);
+        });
+        rt.frame(0.0);
+        assert!(rt.state.installed);
+        assert!(!rt.state.setup_active);
+        assert_eq!(rt.state.service, Service::Stopped);
+        rt.find_by_role("button", "Запустить сервис").expect("launch button");
+        assert!(rt.find_by_role("button", "Остановить сервер").is_err());
     }
 
     #[test]

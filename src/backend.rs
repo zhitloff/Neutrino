@@ -48,6 +48,7 @@ impl Backend {
             events: events.clone(),
             wake: wake.clone(),
             child: None,
+            download: None,
             active_port: paths::DEFAULT_PORT,
         };
         let _ = thread::Builder::new()
@@ -96,11 +97,22 @@ struct ChildState {
     last_probe: Instant,
 }
 
+struct DownloadState {
+    child: Child,
+    lines: Receiver<String>,
+    tail: VecDeque<String>,
+    last_progress: Instant,
+    last_progress_time: Instant,
+    last_bytes: u64,
+    speed_bps: f64,
+}
+
 struct Worker {
     paths: Paths,
     events: Events,
     wake: Wake,
     child: Option<ChildState>,
+    download: Option<DownloadState>,
     active_port: u16,
 }
 
@@ -117,7 +129,7 @@ impl Worker {
         loop {
             match cmd_rx.recv_timeout(Duration::from_millis(90)) {
                 Ok(Command::Shutdown { ack }) => {
-                    self.stop_child();
+                    self.stop_all();
                     if let Some(ack) = ack {
                         let _ = ack.send(());
                     }
@@ -126,19 +138,20 @@ impl Worker {
                 Ok(cmd) => self.handle(cmd),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    self.stop_child();
+                    self.stop_all();
                     return;
                 }
             }
             self.poll_child();
+            self.poll_download();
         }
     }
 
     fn handle(&mut self, cmd: Command) {
         match cmd {
-            Command::Bootstrap { auto_setup } => {
+            Command::Bootstrap => {
                 let deps = self.deps_installed();
-                let weights = weights_present(&self.paths);
+                let weights = weights_present(&self.paths) && draft_present(&self.paths);
                 let bytes = paths::dir_size(&self.paths.models_dir());
                 let config = Config::load(&self.paths.config_file());
                 self.active_port = config.port;
@@ -147,11 +160,7 @@ impl Worker {
                     weights,
                     bytes,
                 });
-                if auto_setup && !(deps && weights) {
-                    if self.child.is_none() {
-                        self.run_setup(config);
-                    }
-                } else if deps && weights {
+                if deps && weights {
                     if self.child.is_none() && http::probe(config.port) {
                         self.emit(Event::ServiceRunning { owned: false });
                     } else if self.child.is_none() {
@@ -161,9 +170,8 @@ impl Worker {
                     self.emit(Event::ServiceStopped);
                 }
             }
-            Command::Setup { config } => {
-                self.active_port = config.port;
-                self.run_setup(config);
+            Command::Setup => {
+                self.run_setup();
             }
             Command::Start { config } => {
                 self.active_port = config.port;
@@ -179,7 +187,13 @@ impl Worker {
                 }
                 self.start_child(config);
             }
-            Command::Stop => self.stop_child(),
+            Command::Stop => {
+                if self.download.is_some() {
+                    self.stop_download();
+                } else {
+                    self.stop_child();
+                }
+            }
             Command::Benchmark { port } => {
                 let events = self.events.clone();
                 let wake = self.wake.clone();
@@ -220,9 +234,12 @@ impl Worker {
         self.emit(Event::ServiceFailed(message.to_string()));
     }
 
-    fn run_setup(&mut self, config: Config) {
+    fn run_setup(&mut self) {
         if self.child.is_some() {
             self.stop_child();
+        }
+        if self.download.is_some() {
+            self.stop_download();
         }
         self.log("Проверка компонентов…");
 
@@ -249,8 +266,209 @@ impl Worker {
                 status: StageStatus::Done,
                 detail: Some("Веса уже на диске".into()),
             });
+            self.emit(Event::SetupFinished);
+        } else {
+            self.start_download();
         }
-        self.start_child(config);
+    }
+
+    /// Downloads the weights with the same Hugging Face helper `fermion serve` uses,
+    /// but in its own process so the server itself is not started.
+    fn start_download(&mut self) {
+        let python = self.paths.python_bin();
+        if !python.is_file() {
+            return self.fail_stage(
+                Stage::Weights,
+                "Не найдено окружение Python для загрузки весов модели",
+            );
+        }
+        let removed = paths::clean_incomplete(&self.paths.models_dir());
+        if removed > 0 {
+            self.log(format!(
+                "Удалено незавершённых загрузок: {removed}. Загрузка начнётся заново."
+            ));
+        }
+        self.emit(Event::ServiceStarting { downloading: true });
+        self.emit(Event::Stage {
+            stage: Stage::Weights,
+            status: StageStatus::Running,
+            detail: Some("Скачивание весов модели…".into()),
+        });
+        self.log("Скачиваем веса Neutrino-2 и draft-голову с Hugging Face…");
+
+        let script = r#"
+import sys
+from fermion._neutrino2.profiles import ensure_weights
+
+model, spec = ensure_weights(need_spec=True, auto_download=True)
+if not model or not spec:
+    sys.exit("не удалось скачать веса модели")
+print("Веса модели загружены.")
+"#;
+        let mut cmd = Process::new(&python);
+        cmd.arg("-c")
+            .arg(script)
+            .env("FERMION_HOME", self.paths.fermion_home())
+            .env("HF_HOME", self.paths.hf_home())
+            .env("HF_HUB_DISABLE_TELEMETRY", "1")
+            .env("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+            .env("PYTHONUNBUFFERED", "1")
+            .current_dir(&self.paths.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                let message = format!("Не удалось запустить загрузку весов: {err}");
+                return self.fail_stage(Stage::Weights, &message);
+            }
+        };
+        let (lines_tx, lines_rx) = mpsc::channel::<String>();
+        if let Some(stdout) = child.stdout.take() {
+            spawn_line_reader(stdout, lines_tx.clone());
+        }
+        if let Some(stderr) = child.stderr.take() {
+            spawn_line_reader(stderr, lines_tx.clone());
+        }
+        drop(lines_tx);
+        let now = Instant::now();
+        self.download = Some(DownloadState {
+            child,
+            lines: lines_rx,
+            tail: VecDeque::new(),
+            last_progress: now - Duration::from_secs(1),
+            last_progress_time: now,
+            last_bytes: paths::dir_size(&self.paths.models_dir()),
+            speed_bps: 0.0,
+        });
+    }
+
+    fn poll_download(&mut self) {
+        let finished = {
+            let Self {
+                paths,
+                events,
+                wake,
+                download,
+                ..
+            } = self;
+            let Some(d) = download.as_mut() else {
+                return;
+            };
+            drain_download_lines(events, wake, d);
+
+            match d.child.try_wait() {
+                Ok(Some(status)) => {
+                    thread::sleep(Duration::from_millis(25));
+                    drain_download_lines(events, wake, d);
+                    let tail: Vec<String> = d.tail.iter().cloned().collect();
+                    let speed = d.speed_bps;
+                    Some((status, tail, speed))
+                }
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now.duration_since(d.last_progress) >= Duration::from_millis(350) {
+                        let bytes = paths::dir_size(&paths.models_dir());
+                        let dt = now
+                            .duration_since(d.last_progress_time)
+                            .as_secs_f64()
+                            .max(0.001);
+                        let instant = bytes.saturating_sub(d.last_bytes) as f64 / dt;
+                        d.speed_bps = if d.speed_bps <= 0.0 {
+                            instant
+                        } else {
+                            d.speed_bps * 0.55 + instant * 0.45
+                        };
+                        d.last_progress = now;
+                        d.last_progress_time = now;
+                        d.last_bytes = bytes;
+                        let total = model_total_bytes();
+                        let speed_bps = d.speed_bps;
+                        emit_to(
+                            events,
+                            wake,
+                            Event::ModelProgress {
+                                bytes,
+                                total,
+                                speed_bps,
+                            },
+                        );
+                    }
+                    None
+                }
+                Err(_) => None,
+            }
+        };
+        let Some((status, tail, speed)) = finished else {
+            return;
+        };
+        self.download = None;
+        if status.success() && weights_present(&self.paths) && draft_present(&self.paths) {
+            let bytes = paths::dir_size(&self.paths.models_dir());
+            let total = model_total_bytes().or(Some(bytes));
+            self.emit(Event::ModelProgress {
+                bytes,
+                total,
+                speed_bps: speed,
+            });
+            self.emit(Event::Stage {
+                stage: Stage::Weights,
+                status: StageStatus::Done,
+                detail: Some("Веса загружены".into()),
+            });
+            self.log("Загрузка завершена. Сервер не запущен — нажмите «Запустить сервис».");
+            self.emit(Event::SetupFinished);
+        } else {
+            let message = if status.success() {
+                "Загрузка весов завершилась, но файлы модели не найдены".to_string()
+            } else {
+                download_error_message(&status, &tail)
+            };
+            self.fail_stage(Stage::Weights, &message);
+        }
+    }
+
+    fn stop_download(&mut self) {
+        self.emit(Event::ServiceStopping);
+        let Some(mut d) = self.download.take() else {
+            self.emit(Event::ServiceStopped);
+            return;
+        };
+        signal_pid(d.child.id(), "TERM");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut exited = false;
+        loop {
+            match d.child.try_wait() {
+                Ok(Some(_)) => {
+                    exited = true;
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+            drain_download_lines(&self.events, &self.wake, &mut d);
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(60));
+        }
+        if !exited {
+            let _ = d.child.kill();
+            let _ = d.child.wait();
+        }
+        drain_download_lines(&self.events, &self.wake, &mut d);
+        thread::sleep(Duration::from_millis(30));
+        drain_download_lines(&self.events, &self.wake, &mut d);
+        self.emit(Event::Log("Загрузка приостановлена.".into()));
+        self.emit(Event::ServiceStopped);
+    }
+
+    fn stop_all(&mut self) {
+        if self.download.is_some() {
+            self.stop_download();
+        }
+        self.stop_child();
     }
 
     fn ensure_uv(&mut self) -> Result<PathBuf, String> {
@@ -766,6 +984,31 @@ fn drain_lines_into(events: &Events, wake: &Wake, ch: &mut ChildState) {
             emit_to(events, wake, Event::Speed(sample));
         }
         emit_to(events, wake, Event::Log(line));
+    }
+}
+
+fn drain_download_lines(events: &Events, wake: &Wake, d: &mut DownloadState) {
+    while let Ok(raw) = d.lines.try_recv() {
+        let line = clean_line(&raw);
+        if line.is_empty() {
+            continue;
+        }
+        d.tail.push_back(clip_line(&line, 240));
+        if d.tail.len() > 24 {
+            d.tail.pop_front();
+        }
+        emit_to(events, wake, Event::Log(line));
+    }
+}
+
+fn download_error_message(status: &ExitStatus, tail: &[String]) -> String {
+    let code = match status.code() {
+        Some(code) => format!("код {code}"),
+        None => "сигнал".into(),
+    };
+    match tail.iter().rev().find(|line| !line.is_empty()) {
+        Some(line) => format!("Загрузка весов прервалась ({code}): {}", clip_line(line, 180)),
+        None => format!("Загрузка весов прервалась ({code})."),
     }
 }
 
