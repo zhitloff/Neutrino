@@ -20,33 +20,52 @@ use crate::protocol::{
     Command, Event, Stage, StageStatus, clean_line, clip_line, parse_request_log,
 };
 
+const WORKER_TICK: Duration = Duration::from_millis(90);
+const PROGRESS_EVERY: Duration = Duration::from_millis(350);
+const PROBE_EVERY: Duration = Duration::from_millis(450);
+const STOP_GRACE: Duration = Duration::from_secs(4);
+const STOP_POLL: Duration = Duration::from_millis(60);
+const DRAIN_SETTLE: Duration = Duration::from_millis(25);
+const BENCH_LOG_DELAY: Duration = Duration::from_millis(180);
+const TAIL_CAP: usize = 24;
+const TAIL_CLIP: usize = 240;
+
 type Events = Arc<Mutex<Vec<Event>>>;
 type Wake = Arc<Mutex<Option<Waker>>>;
 
-fn emit_to(events: &Events, wake: &Wake, event: Event) {
-    events.lock().unwrap().push(event);
-    let waker = wake.lock().unwrap().clone();
-    if let Some(wake) = waker {
-        wake();
+/// Shared handle for queuing worker events and waking the UI thread.
+#[derive(Clone)]
+struct EventSink {
+    events: Events,
+    wake: Wake,
+}
+
+impl EventSink {
+    fn emit(&self, event: Event) {
+        self.events.lock().unwrap().push(event);
+        let waker = self.wake.lock().unwrap().clone();
+        if let Some(wake) = waker {
+            wake();
+        }
     }
 }
 
 /// UI-thread handle to the background worker.
 pub struct Backend {
     cmd_tx: Sender<Command>,
-    events: Events,
-    wake: Wake,
+    sink: EventSink,
 }
 
 impl Backend {
     pub fn new(paths: Paths) -> Backend {
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
-        let events: Events = Arc::new(Mutex::new(Vec::new()));
-        let wake: Wake = Arc::new(Mutex::new(None));
+        let sink = EventSink {
+            events: Arc::new(Mutex::new(Vec::new())),
+            wake: Arc::new(Mutex::new(None)),
+        };
         let worker = Worker {
             paths,
-            events: events.clone(),
-            wake: wake.clone(),
+            sink: sink.clone(),
             child: None,
             download: None,
             active_port: paths::DEFAULT_PORT,
@@ -54,11 +73,7 @@ impl Backend {
         let _ = thread::Builder::new()
             .name("neutrino-worker".into())
             .spawn(move || worker.run(cmd_rx));
-        Backend {
-            cmd_tx,
-            events,
-            wake,
-        }
+        Backend { cmd_tx, sink }
     }
 
     pub fn send(&self, cmd: Command) {
@@ -66,11 +81,11 @@ impl Backend {
     }
 
     pub fn set_waker(&self, waker: Waker) {
-        *self.wake.lock().unwrap() = Some(waker);
+        *self.sink.wake.lock().unwrap() = Some(waker);
     }
 
     pub fn drain(&self) -> Vec<Event> {
-        std::mem::take(&mut *self.events.lock().unwrap())
+        std::mem::take(&mut *self.sink.events.lock().unwrap())
     }
 
     /// Stop the server (and any external instance we started earlier) and wait briefly.
@@ -81,36 +96,103 @@ impl Backend {
     }
 }
 
+/// Child stdout/stderr lines with a bounded tail kept for error messages.
+struct Output {
+    lines: Receiver<String>,
+    tail: VecDeque<String>,
+}
+
+impl Output {
+    fn new(lines: Receiver<String>) -> Self {
+        Self {
+            lines,
+            tail: VecDeque::new(),
+        }
+    }
+
+    /// Drain available lines, cleaning/filtering them and updating the tail.
+    fn poll(&mut self, mut on_line: impl FnMut(&str)) {
+        while let Ok(raw) = self.lines.try_recv() {
+            let line = clean_line(&raw);
+            if line.is_empty() {
+                continue;
+            }
+            self.tail.push_back(clip_line(&line, TAIL_CLIP));
+            if self.tail.len() > TAIL_CAP {
+                self.tail.pop_front();
+            }
+            on_line(&line);
+        }
+    }
+
+    fn tail(&self) -> Vec<String> {
+        self.tail.iter().cloned().collect()
+    }
+}
+
+/// Smoothed download speed estimated from files growing on disk.
+struct ProgressTracker {
+    last_progress: Instant,
+    last_at: Instant,
+    last_bytes: u64,
+    speed_bps: f64,
+}
+
+impl ProgressTracker {
+    fn new(now: Instant, bytes: u64) -> Self {
+        Self {
+            last_progress: now - Duration::from_secs(1),
+            last_at: now,
+            last_bytes: bytes,
+            speed_bps: 0.0,
+        }
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        now.duration_since(self.last_progress) >= PROGRESS_EVERY
+    }
+
+    /// Record the current on-disk size and return the exponentially smoothed speed.
+    fn record(&mut self, now: Instant, bytes: u64) -> f64 {
+        let dt = now.duration_since(self.last_at).as_secs_f64().max(0.001);
+        let instant = bytes.saturating_sub(self.last_bytes) as f64 / dt;
+        self.speed_bps = if self.speed_bps <= 0.0 {
+            instant
+        } else {
+            self.speed_bps * 0.55 + instant * 0.45
+        };
+        self.last_progress = now;
+        self.last_at = now;
+        self.last_bytes = bytes;
+        self.speed_bps
+    }
+
+    fn speed_bps(&self) -> f64 {
+        self.speed_bps
+    }
+}
+
 struct ChildState {
     child: Child,
-    lines: Receiver<String>,
+    out: Output,
     port: u16,
     ready: bool,
     saw_ready: bool,
     stopping: bool,
     downloading: bool,
-    tail: VecDeque<String>,
-    last_progress: Instant,
-    last_progress_time: Instant,
-    last_bytes: u64,
-    speed_bps: f64,
+    progress: ProgressTracker,
     last_probe: Instant,
 }
 
 struct DownloadState {
     child: Child,
-    lines: Receiver<String>,
-    tail: VecDeque<String>,
-    last_progress: Instant,
-    last_progress_time: Instant,
-    last_bytes: u64,
-    speed_bps: f64,
+    out: Output,
+    progress: ProgressTracker,
 }
 
 struct Worker {
     paths: Paths,
-    events: Events,
-    wake: Wake,
+    sink: EventSink,
     child: Option<ChildState>,
     download: Option<DownloadState>,
     active_port: u16,
@@ -118,7 +200,7 @@ struct Worker {
 
 impl Worker {
     fn emit(&self, event: Event) {
-        emit_to(&self.events, &self.wake, event);
+        self.sink.emit(event);
     }
 
     fn log(&self, message: impl Into<String>) {
@@ -127,7 +209,7 @@ impl Worker {
 
     fn run(mut self, cmd_rx: Receiver<Command>) {
         loop {
-            match cmd_rx.recv_timeout(Duration::from_millis(90)) {
+            match cmd_rx.recv_timeout(WORKER_TICK) {
                 Ok(Command::Shutdown { ack }) => {
                     self.stop_all();
                     if let Some(ack) = ack {
@@ -195,17 +277,16 @@ impl Worker {
                 }
             }
             Command::Benchmark { port } => {
-                let events = self.events.clone();
-                let wake = self.wake.clone();
+                let sink = self.sink.clone();
                 let _ = thread::Builder::new()
                     .name("neutrino-bench".into())
                     .spawn(move || {
                         let result = http::benchmark(port, Duration::from_secs(180));
                         if result.is_ok() {
                             // Let the server's request log line reach the worker first.
-                            thread::sleep(Duration::from_millis(180));
+                            thread::sleep(BENCH_LOG_DELAY);
                         }
-                        emit_to(&events, &wake, Event::BenchmarkDone(result));
+                        sink.emit(Event::BenchmarkDone(result));
                     });
             }
             Command::Shutdown { .. } => {}
@@ -324,23 +405,13 @@ print("Веса модели загружены.")
                 return self.fail_stage(Stage::Weights, &message);
             }
         };
-        let (lines_tx, lines_rx) = mpsc::channel::<String>();
-        if let Some(stdout) = child.stdout.take() {
-            spawn_line_reader(stdout, lines_tx.clone());
-        }
-        if let Some(stderr) = child.stderr.take() {
-            spawn_line_reader(stderr, lines_tx.clone());
-        }
-        drop(lines_tx);
         let now = Instant::now();
+        let out = spawn_output(&mut child);
+        let progress = ProgressTracker::new(now, paths::dir_size(&self.paths.models_dir()));
         self.download = Some(DownloadState {
             child,
-            lines: lines_rx,
-            tail: VecDeque::new(),
-            last_progress: now - Duration::from_secs(1),
-            last_progress_time: now,
-            last_bytes: paths::dir_size(&self.paths.models_dir()),
-            speed_bps: 0.0,
+            out,
+            progress,
         });
     }
 
@@ -348,52 +419,31 @@ print("Веса модели загружены.")
         let finished = {
             let Self {
                 paths,
-                events,
-                wake,
+                sink,
                 download,
                 ..
             } = self;
             let Some(d) = download.as_mut() else {
                 return;
             };
-            drain_download_lines(events, wake, d);
+            drain_log(&mut d.out, sink);
 
             match d.child.try_wait() {
                 Ok(Some(status)) => {
-                    thread::sleep(Duration::from_millis(25));
-                    drain_download_lines(events, wake, d);
-                    let tail: Vec<String> = d.tail.iter().cloned().collect();
-                    let speed = d.speed_bps;
-                    Some((status, tail, speed))
+                    thread::sleep(DRAIN_SETTLE);
+                    drain_log(&mut d.out, sink);
+                    Some((status, d.out.tail(), d.progress.speed_bps()))
                 }
                 Ok(None) => {
                     let now = Instant::now();
-                    if now.duration_since(d.last_progress) >= Duration::from_millis(350) {
+                    if d.progress.due(now) {
                         let bytes = paths::dir_size(&paths.models_dir());
-                        let dt = now
-                            .duration_since(d.last_progress_time)
-                            .as_secs_f64()
-                            .max(0.001);
-                        let instant = bytes.saturating_sub(d.last_bytes) as f64 / dt;
-                        d.speed_bps = if d.speed_bps <= 0.0 {
-                            instant
-                        } else {
-                            d.speed_bps * 0.55 + instant * 0.45
-                        };
-                        d.last_progress = now;
-                        d.last_progress_time = now;
-                        d.last_bytes = bytes;
-                        let total = model_total_bytes();
-                        let speed_bps = d.speed_bps;
-                        emit_to(
-                            events,
-                            wake,
-                            Event::ModelProgress {
-                                bytes,
-                                total,
-                                speed_bps,
-                            },
-                        );
+                        let speed_bps = d.progress.record(now, bytes);
+                        sink.emit(Event::ModelProgress {
+                            bytes,
+                            total: model_total_bytes(),
+                            speed_bps,
+                        });
                     }
                     None
                 }
@@ -415,7 +465,7 @@ print("Веса модели загружены.")
             self.emit(Event::Stage {
                 stage: Stage::Weights,
                 status: StageStatus::Done,
-                detail: Some("Веса загружены".into()),
+                detail: Some(Stage::Weights.done_detail().into()),
             });
             self.log("Загрузка завершена. Сервер не запущен — нажмите «Запустить сервис».");
             self.emit(Event::SetupFinished);
@@ -435,31 +485,11 @@ print("Веса модели загружены.")
             self.emit(Event::ServiceStopped);
             return;
         };
-        signal_pid(d.child.id(), "TERM");
-        let deadline = Instant::now() + Duration::from_secs(4);
-        let mut exited = false;
-        loop {
-            match d.child.try_wait() {
-                Ok(Some(_)) => {
-                    exited = true;
-                    break;
-                }
-                Ok(None) => {}
-                Err(_) => break,
-            }
-            drain_download_lines(&self.events, &self.wake, &mut d);
-            if Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(Duration::from_millis(60));
-        }
-        if !exited {
-            let _ = d.child.kill();
-            let _ = d.child.wait();
-        }
-        drain_download_lines(&self.events, &self.wake, &mut d);
-        thread::sleep(Duration::from_millis(30));
-        drain_download_lines(&self.events, &self.wake, &mut d);
+        let sink = self.sink.clone();
+        terminate_child(&mut d.child, || drain_log(&mut d.out, &sink));
+        drain_log(&mut d.out, &sink);
+        thread::sleep(DRAIN_SETTLE);
+        drain_log(&mut d.out, &sink);
         self.emit(Event::Log("Загрузка приостановлена.".into()));
         self.emit(Event::ServiceStopped);
     }
@@ -545,7 +575,7 @@ print("Веса модели загружены.")
 
         let mut uv_file = extract.join(format!("uv-{triple}")).join("uv");
         if !uv_file.is_file() {
-            uv_file = find_file_named(&extract, "uv", 0)
+            uv_file = paths::find_file_named(&extract, "uv", 6)
                 .ok_or_else(|| "в архиве uv не найден бинарник".to_string())?;
         }
         std::fs::create_dir_all(self.paths.bin_dir())
@@ -695,24 +725,10 @@ print("Веса модели загружены.")
             Ok(child) => child,
             Err(err) => {
                 let message = format!("Не удалось запустить сервер: {err}");
-                self.emit(Event::Stage {
-                    stage: Stage::Launch,
-                    status: StageStatus::Failed,
-                    detail: Some(clip_line(&message, 140)),
-                });
-                self.emit(Event::Log(format!("Ошибка: {message}")));
-                self.emit(Event::ServiceFailed(message));
-                return;
+                return self.fail_stage(Stage::Launch, &message);
             }
         };
-        let (lines_tx, lines_rx) = mpsc::channel::<String>();
-        if let Some(stdout) = child.stdout.take() {
-            spawn_line_reader(stdout, lines_tx.clone());
-        }
-        if let Some(stderr) = child.stderr.take() {
-            spawn_line_reader(stderr, lines_tx.clone());
-        }
-        drop(lines_tx);
+        let out = spawn_output(&mut child);
 
         self.emit(Event::Log(format!(
             "Запуск: fermion serve neutrino-2 --port {} --ctx {} --effort {}{}",
@@ -727,81 +743,46 @@ print("Веса модели загружены.")
             ));
         }
         let now = Instant::now();
+        let progress = ProgressTracker::new(now, paths::dir_size(&self.paths.models_dir()));
         self.child = Some(ChildState {
             child,
-            lines: lines_rx,
+            out,
             port: config.port,
             ready: false,
             saw_ready: false,
             stopping: false,
             downloading,
-            tail: VecDeque::new(),
-            last_progress: now - Duration::from_secs(1),
-            last_progress_time: now,
-            last_bytes: paths::dir_size(&self.paths.models_dir()),
-            speed_bps: 0.0,
+            progress,
             last_probe: now - Duration::from_secs(1),
         });
-    }
-
-    fn drain_child_lines(&self, ch: &mut ChildState) {
-        while let Ok(raw) = ch.lines.try_recv() {
-            self.on_child_line(ch, &raw);
-        }
-    }
-
-    fn on_child_line(&self, ch: &mut ChildState, raw: &str) {
-        let line = clean_line(raw);
-        if line.is_empty() {
-            return;
-        }
-        if line.contains("OpenAI API") {
-            ch.saw_ready = true;
-        }
-        ch.tail.push_back(clip_line(&line, 240));
-        if ch.tail.len() > 24 {
-            ch.tail.pop_front();
-        }
-        if ch.downloading && line.contains("Downloading ") {
-            self.emit(Event::Stage {
-                stage: Stage::Weights,
-                status: StageStatus::Running,
-                detail: Some(clip_line(&line, 110)),
-            });
-        }
-        if let Some(sample) = parse_request_log(&line) {
-            self.emit(Event::Speed(sample));
-        }
-        self.emit(Event::Log(line));
     }
 
     fn poll_child(&mut self) {
         let Self {
             paths,
-            events,
-            wake,
+            sink,
             child,
             ..
         } = self;
         let Some(ch) = child.as_mut() else {
             return;
         };
-        drain_lines_into(events, wake, ch);
+        drain_child_lines(ch, sink);
 
         // 1. Process exit (checked before readiness probes).
         match ch.child.try_wait() {
             Ok(Some(status)) => {
-                thread::sleep(Duration::from_millis(25));
-                drain_lines_into(events, wake, ch);
+                thread::sleep(DRAIN_SETTLE);
+                drain_child_lines(ch, sink);
                 let was_stopping = ch.stopping;
-                let tail: Vec<String> = ch.tail.iter().cloned().collect();
+                let tail = ch.out.tail();
                 *child = None;
                 if was_stopping {
-                    emit_to(events, wake, Event::ServiceStopped);
+                    sink.emit(Event::ServiceStopped);
                 } else {
                     let message = exit_message(&status, &tail);
-                    emit_to(events, wake, Event::Log(format!("Ошибка: {message}")));
-                    emit_to(events, wake, Event::ServiceFailed(message));
+                    sink.emit(Event::Log(format!("Ошибка: {message}")));
+                    sink.emit(Event::ServiceFailed(message));
                 }
                 return;
             }
@@ -815,81 +796,49 @@ print("Веса модели загружены.")
         }
 
         // 2. Weight download progress, measured from the files growing on disk.
-        if ch.downloading && now.duration_since(ch.last_progress) >= Duration::from_millis(350) {
+        if ch.downloading && ch.progress.due(now) {
             let bytes = paths::dir_size(&paths.models_dir());
-            let dt = now
-                .duration_since(ch.last_progress_time)
-                .as_secs_f64()
-                .max(0.001);
-            let instant = bytes.saturating_sub(ch.last_bytes) as f64 / dt;
-            ch.speed_bps = if ch.speed_bps <= 0.0 {
-                instant
-            } else {
-                ch.speed_bps * 0.55 + instant * 0.45
-            };
-            ch.last_progress = now;
-            ch.last_progress_time = now;
-            ch.last_bytes = bytes;
+            let speed_bps = ch.progress.record(now, bytes);
             let total = model_total_bytes();
             let weights_ok = weights_present(paths) && draft_present(paths);
             if weights_ok {
                 ch.downloading = false;
-                emit_to(
-                    events,
-                    wake,
-                    Event::ModelProgress {
-                        bytes: total.unwrap_or(bytes).max(bytes),
-                        total,
-                        speed_bps: ch.speed_bps,
-                    },
-                );
-                emit_to(
-                    events,
-                    wake,
-                    Event::Stage {
-                        stage: Stage::Weights,
-                        status: StageStatus::Done,
-                        detail: Some("Веса загружены".into()),
-                    },
-                );
-                emit_to(
-                    events,
-                    wake,
-                    Event::Stage {
-                        stage: Stage::Launch,
-                        status: StageStatus::Running,
-                        detail: Some("Загрузка модели в память…".into()),
-                    },
-                );
+                sink.emit(Event::ModelProgress {
+                    bytes: total.unwrap_or(bytes).max(bytes),
+                    total,
+                    speed_bps,
+                });
+                sink.emit(Event::Stage {
+                    stage: Stage::Weights,
+                    status: StageStatus::Done,
+                    detail: Some(Stage::Weights.done_detail().into()),
+                });
+                sink.emit(Event::Stage {
+                    stage: Stage::Launch,
+                    status: StageStatus::Running,
+                    detail: Some("Загрузка модели в память…".into()),
+                });
             } else {
-                emit_to(
-                    events,
-                    wake,
-                    Event::ModelProgress {
-                        bytes,
-                        total,
-                        speed_bps: ch.speed_bps,
-                    },
-                );
+                sink.emit(Event::ModelProgress {
+                    bytes,
+                    total,
+                    speed_bps,
+                });
             }
         }
 
         // 3. Readiness probe once the server says it is listening (or weights are on disk).
-        if now.duration_since(ch.last_probe) >= Duration::from_millis(450) {
+        if now.duration_since(ch.last_probe) >= PROBE_EVERY {
             ch.last_probe = now;
             let maybe_up = ch.saw_ready || (!ch.downloading && weights_present(paths));
             if maybe_up && http::probe(ch.port) {
                 ch.ready = true;
-                emit_to(
-                    events,
-                    wake,
-                    Event::Stage {
-                        stage: Stage::Launch,
-                        status: StageStatus::Done,
-                        detail: Some("Сервер готов".into()),
-                    },
-                );
-                emit_to(events, wake, Event::ServiceRunning { owned: true });
+                sink.emit(Event::Stage {
+                    stage: Stage::Launch,
+                    status: StageStatus::Done,
+                    detail: Some(Stage::Launch.done_detail().into()),
+                });
+                sink.emit(Event::ServiceRunning { owned: true });
             }
         }
     }
@@ -897,31 +846,22 @@ print("Веса модели загружены.")
     fn stop_child(&mut self) {
         self.emit(Event::ServiceStopping);
         if let Some(mut ch) = self.child.take() {
-            signal_pid(ch.child.id(), "TERM");
-            let deadline = Instant::now() + Duration::from_secs(4);
-            let mut exited = false;
-            loop {
-                match ch.child.try_wait() {
-                    Ok(Some(_)) => {
-                        exited = true;
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(_) => break,
-                }
-                self.drain_child_lines(&mut ch);
-                if Instant::now() >= deadline {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(60));
+            let sink = self.sink.clone();
+            {
+                let ChildState {
+                    child,
+                    out,
+                    saw_ready,
+                    downloading,
+                    ..
+                } = &mut ch;
+                terminate_child(child, || {
+                    drain_child_output(out, saw_ready, *downloading, &sink)
+                });
             }
-            if !exited {
-                let _ = ch.child.kill();
-                let _ = ch.child.wait();
-            }
-            self.drain_child_lines(&mut ch);
-            thread::sleep(Duration::from_millis(30));
-            self.drain_child_lines(&mut ch);
+            drain_child_lines(&mut ch, &sink);
+            thread::sleep(DRAIN_SETTLE);
+            drain_child_lines(&mut ch, &sink);
             self.emit(Event::Log("Сервер остановлен.".into()));
             self.emit(Event::ServiceStopped);
             return;
@@ -956,49 +896,77 @@ print("Веса модели загружены.")
     }
 }
 
-fn drain_lines_into(events: &Events, wake: &Wake, ch: &mut ChildState) {
-    while let Ok(raw) = ch.lines.try_recv() {
-        let line = clean_line(&raw);
-        if line.is_empty() {
-            continue;
-        }
-        if line.contains("OpenAI API") {
-            ch.saw_ready = true;
-        }
-        ch.tail.push_back(clip_line(&line, 240));
-        if ch.tail.len() > 24 {
-            ch.tail.pop_front();
-        }
-        if ch.downloading && line.contains("Downloading ") {
-            emit_to(
-                events,
-                wake,
-                Event::Stage {
-                    stage: Stage::Weights,
-                    status: StageStatus::Running,
-                    detail: Some(clip_line(&line, 110)),
-                },
-            );
-        }
-        if let Some(sample) = parse_request_log(&line) {
-            emit_to(events, wake, Event::Speed(sample));
-        }
-        emit_to(events, wake, Event::Log(line));
+/// Spawn background line readers for the child's stdout and stderr.
+fn spawn_output(child: &mut Child) -> Output {
+    let (lines_tx, lines_rx) = mpsc::channel::<String>();
+    if let Some(stdout) = child.stdout.take() {
+        spawn_line_reader(stdout, lines_tx.clone());
     }
+    if let Some(stderr) = child.stderr.take() {
+        spawn_line_reader(stderr, lines_tx.clone());
+    }
+    drop(lines_tx);
+    Output::new(lines_rx)
 }
 
-fn drain_download_lines(events: &Events, wake: &Wake, d: &mut DownloadState) {
-    while let Ok(raw) = d.lines.try_recv() {
-        let line = clean_line(&raw);
-        if line.is_empty() {
-            continue;
+fn drain_log(out: &mut Output, sink: &EventSink) {
+    out.poll(|line| sink.emit(Event::Log(line.to_string())));
+}
+
+fn drain_child_output(
+    out: &mut Output,
+    saw_ready: &mut bool,
+    downloading: bool,
+    sink: &EventSink,
+) {
+    out.poll(|line| {
+        if line.contains("OpenAI API") {
+            *saw_ready = true;
         }
-        d.tail.push_back(clip_line(&line, 240));
-        if d.tail.len() > 24 {
-            d.tail.pop_front();
+        if downloading && line.contains("Downloading ") {
+            sink.emit(Event::Stage {
+                stage: Stage::Weights,
+                status: StageStatus::Running,
+                detail: Some(clip_line(line, 110)),
+            });
         }
-        emit_to(events, wake, Event::Log(line));
+        if let Some(sample) = parse_request_log(line) {
+            sink.emit(Event::Speed(sample));
+        }
+        sink.emit(Event::Log(line.to_string()));
+    });
+}
+
+fn drain_child_lines(ch: &mut ChildState, sink: &EventSink) {
+    drain_child_output(&mut ch.out, &mut ch.saw_ready, ch.downloading, sink);
+}
+
+/// Ask the child to exit, wait up to `STOP_GRACE`, then kill it. `on_tick` is called
+/// while waiting so pending output can still be drained.
+fn terminate_child(child: &mut Child, mut on_tick: impl FnMut()) -> bool {
+    signal_pid(child.id(), "TERM");
+    let deadline = Instant::now() + STOP_GRACE;
+    let mut exited = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                exited = true;
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        on_tick();
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(STOP_POLL);
     }
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    exited
 }
 
 fn download_error_message(status: &ExitStatus, tail: &[String]) -> String {
@@ -1114,23 +1082,6 @@ fn spawn_line_reader<R: Read + Send + 'static>(mut reader: R, tx: Sender<String>
         });
 }
 
-fn find_file_named(dir: &Path, name: &str, depth: u8) -> Option<PathBuf> {
-    if depth > 6 {
-        return None;
-    }
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(found) = find_file_named(&path, name, depth + 1) {
-                return Some(found);
-            }
-        } else if path.file_name().and_then(|n| n.to_str()) == Some(name) {
-            return Some(path);
-        }
-    }
-    None
-}
-
 #[cfg(unix)]
 fn signal_pid(pid: u32, signal: &str) {
     let _ = Process::new("kill")
@@ -1165,4 +1116,67 @@ fn process_alive(pid: u32) -> bool {
 #[cfg(windows)]
 fn process_alive(_pid: u32) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_cleans_lines_and_caps_tail() {
+        let (tx, rx) = mpsc::channel();
+        tx.send("\u{1b}[32mhello\u{1b}[0m".to_string()).unwrap();
+        tx.send("   ".to_string()).unwrap();
+        tx.send("world".to_string()).unwrap();
+        let mut out = Output::new(rx);
+        let mut seen = Vec::new();
+        out.poll(|line| seen.push(line.to_string()));
+        assert_eq!(seen, vec!["hello", "world"]);
+        assert_eq!(out.tail(), vec!["hello", "world"]);
+        for i in 0..(TAIL_CAP + 5) {
+            tx.send(format!("line {i}")).unwrap();
+        }
+        out.poll(|_| {});
+        assert_eq!(out.tail().len(), TAIL_CAP);
+        assert_eq!(out.tail().last().unwrap(), &format!("line {}", TAIL_CAP + 4));
+    }
+
+    #[test]
+    fn progress_tracker_smooths_speed() {
+        let now = Instant::now();
+        let mut tracker = ProgressTracker::new(now, 0);
+        assert!(tracker.due(now));
+        let first = tracker.record(now + Duration::from_millis(400), 1_000);
+        assert!((first - 2_500.0).abs() < 1e-6);
+        assert!(!tracker.due(now + Duration::from_millis(500)));
+        let second = tracker.record(now + Duration::from_millis(800), 2_000);
+        assert!((second - 2_500.0).abs() < 1e-6);
+        assert_eq!(tracker.speed_bps(), second);
+    }
+
+    #[test]
+    fn join_error_appends_context() {
+        assert_eq!(join_error("failed".into(), ""), "failed");
+        assert_eq!(join_error("failed".into(), "last line"), "last line (failed)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_message_picks_the_most_relevant_line() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = ExitStatus::from_raw(1 << 8);
+        let tail = vec![
+            "starting".to_string(),
+            "OSError: [Errno 48] Address already in use".to_string(),
+            "done".to_string(),
+        ];
+        let message = exit_message(&status, &tail);
+        assert!(message.contains("код 1"));
+        assert!(message.contains("Address already in use"));
+        let plain = exit_message(&status, &["starting".to_string()]);
+        assert_eq!(plain, "Сервер завершился (код 1).");
+        let dl = download_error_message(&status, &tail);
+        assert!(dl.contains("Загрузка весов прервалась"));
+        assert!(dl.contains("done"));
+    }
 }

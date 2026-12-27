@@ -41,7 +41,20 @@ impl Stage {
             Stage::Launch => "загрузка модели в память",
         }
     }
+
+    /// Detail label shown once the stage has completed successfully.
+    pub fn done_detail(self) -> &'static str {
+        match self {
+            Stage::Runtime => "uv и Python 3.12 готовы",
+            Stage::Package => "fermion-research установлен",
+            Stage::Weights => "Веса загружены",
+            Stage::Launch => "Сервер готов",
+        }
+    }
 }
+
+/// Detail label for weights that are already present on disk (no download needed).
+pub const WEIGHTS_ON_DISK: &str = "Веса уже на диске";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StageStatus {
@@ -225,18 +238,23 @@ pub fn clip_line(line: &str, max_chars: usize) -> String {
     out
 }
 
+/// Replace the decimal point with a Russian decimal comma.
+pub fn decimal_comma(text: impl Into<String>) -> String {
+    text.into().replace('.', ",")
+}
+
 pub fn format_gb(bytes: u64) -> String {
     let gb = bytes as f64 / 1e9;
-    format!("{gb:.2}").replace('.', ",")
+    decimal_comma(format!("{gb:.2}"))
 }
 
 pub fn format_bytes(bytes: u64) -> String {
     if bytes >= 1_000_000_000 {
         format!("{} ГБ", format_gb(bytes))
     } else if bytes >= 1_000_000 {
-        format!("{:.0} МБ", bytes as f64 / 1e6).replace('.', ",")
+        decimal_comma(format!("{:.0} МБ", bytes as f64 / 1e6))
     } else if bytes >= 1_000 {
-        format!("{} КБ", bytes / 1_000).replace('.', ",")
+        decimal_comma(format!("{} КБ", bytes / 1_000))
     } else {
         format!("{bytes} Б")
     }
@@ -244,13 +262,13 @@ pub fn format_bytes(bytes: u64) -> String {
 
 pub fn format_rate(bytes_per_sec: f64) -> String {
     if bytes_per_sec >= 1_000_000_000.0 {
-        format!("{:.2} ГБ/с", bytes_per_sec / 1e9).replace('.', ",")
+        decimal_comma(format!("{:.2} ГБ/с", bytes_per_sec / 1e9))
     } else if bytes_per_sec >= 1_000_000.0 {
-        format!("{:.1} МБ/с", bytes_per_sec / 1e6).replace('.', ",")
+        decimal_comma(format!("{:.1} МБ/с", bytes_per_sec / 1e6))
     } else if bytes_per_sec >= 1_000.0 {
-        format!("{:.0} КБ/с", bytes_per_sec / 1e3).replace('.', ",")
+        decimal_comma(format!("{:.0} КБ/с", bytes_per_sec / 1e3))
     } else {
-        format!("{:.0} Б/с", bytes_per_sec).replace('.', ",")
+        decimal_comma(format!("{:.0} Б/с", bytes_per_sec))
     }
 }
 

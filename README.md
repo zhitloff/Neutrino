@@ -61,7 +61,7 @@ cargo test                   # модульные + UI-тесты (headless)
 
 ### Дистрибутив macOS (DMG)
 
-Готовый образ лежит в `dist/Neutrino-0.2.2-macos-aarch64.dmg` (Apple Silicon, macOS 26+).
+Готовый образ лежит в `dist/Neutrino-0.2.3-macos-aarch64.dmg` (Apple Silicon, macOS 26+).
 Внутри — `Neutrino.app` с иконкой, `Info.plist` и ad-hoc подписью, а рядом ярлык папки
 **Applications** (`/Applications`): откройте DMG и перетащите `Neutrino.app` на этот ярлык.
 Окно DMG уже размечено (приложение слева, Applications справа). Так как сертификат Developer ID
@@ -72,7 +72,7 @@ cargo test                   # модульные + UI-тесты (headless)
 
 ```sh
 rune bundle --format app     # → target/bundle/Neutrino.app (настройки в rune.toml)
-scripts/make-dmg.sh          # → dist/Neutrino-0.2.2-macos-aarch64.dmg
+scripts/make-dmg.sh          # → dist/Neutrino-0.2.3-macos-aarch64.dmg
 scripts/make-dmg.sh --rebuild  # то же самое, но сначала пересобрать бинарник и .app
 ```
 

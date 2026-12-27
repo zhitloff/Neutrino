@@ -5,7 +5,8 @@
 Neutrino — десктопное приложение на Rust + Rune для локального запуска LLM Neutrino-2
 (рантайм `fermion-research`, сервер `fermion serve neutrino-2`). Интерфейс и тексты — на русском.
 
-- `src/` — исходники приложения: `main.rs` (окно, сцены, жизненный цикл), `ui.rs` (интерфейс),
+- `src/` — исходники приложения: `main.rs` (окно, жизненный цикл), `scenes.rs` (демо-сцены),
+  `ui/` (интерфейс: `mod.rs`, `components.rs`, `dashboard.rs`, `setup.rs`), `tests.rs` (UI-тесты),
   `state.rs`, `backend.rs` (воркер: установка, сервер, замер скорости), `theme.rs`, `config.rs`,
   `paths.rs`, `protocol.rs`, `http.rs`.
 - `INFO/` — справочные материалы по оригинальной установке Fermion/Neutrino-2 (не изменять без нужды).

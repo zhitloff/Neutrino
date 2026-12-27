@@ -208,38 +208,15 @@ pub fn model_total_bytes() -> Option<u64> {
     is_apple_silicon().then_some(MAC_TOTAL_BYTES)
 }
 
-/// Sum of regular files under `path` (follows symlinks, bounded depth).
-pub fn dir_size(path: &Path) -> u64 {
-    fn walk(path: &Path, depth: u8) -> u64 {
-        if depth > 8 {
-            return 0;
-        }
-        let Ok(entries) = std::fs::read_dir(path) else {
-            return 0;
-        };
-        let mut total = 0;
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Ok(meta) = std::fs::metadata(&p) else {
-                continue;
-            };
-            if meta.is_dir() {
-                total += walk(&p, depth + 1);
-            } else if meta.is_file() {
-                total += meta.len();
-            }
-        }
-        total
-    }
-    walk(path, 0)
-}
-
-/// Remove aborted Hugging Face downloads (`*.incomplete`) left by an interrupted first run.
-/// `hf_hub_download` starts over when `fermion serve` restarts, so stale partials would only
-/// inflate the download-size readout and waste disk space.
-pub fn clean_incomplete(models_dir: &Path) -> usize {
-    fn walk(dir: &Path, depth: u8, removed: &mut usize) {
-        if depth > 8 {
+/// Walk regular files under `dir` (following symlinks, bounded depth).
+fn walk_files(dir: &Path, max_depth: u8, visit: &mut impl FnMut(&Path, &std::fs::Metadata)) {
+    fn walk(
+        dir: &Path,
+        depth: u8,
+        max_depth: u8,
+        visit: &mut impl FnMut(&Path, &std::fs::Metadata),
+    ) {
+        if depth > max_depth {
             return;
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -251,21 +228,48 @@ pub fn clean_incomplete(models_dir: &Path) -> usize {
                 continue;
             };
             if meta.is_dir() {
-                walk(&path, depth + 1, removed);
-            } else if meta.is_file()
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(".incomplete"))
-                && std::fs::remove_file(&path).is_ok()
-            {
-                *removed += 1;
+                walk(&path, depth + 1, max_depth, visit);
+            } else if meta.is_file() {
+                visit(&path, &meta);
             }
         }
     }
+    walk(dir, 0, max_depth, visit);
+}
+
+/// Sum of regular files under `path` (follows symlinks, bounded depth).
+pub fn dir_size(path: &Path) -> u64 {
+    let mut total = 0;
+    walk_files(path, 8, &mut |_, meta| total += meta.len());
+    total
+}
+
+/// Remove aborted Hugging Face downloads (`*.incomplete`) left by an interrupted first run.
+/// `hf_hub_download` starts over when `fermion serve` restarts, so stale partials would only
+/// inflate the download-size readout and waste disk space.
+pub fn clean_incomplete(models_dir: &Path) -> usize {
     let mut removed = 0;
-    walk(models_dir, 0, &mut removed);
+    walk_files(models_dir, 8, &mut |path, _| {
+        let is_incomplete = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".incomplete"));
+        if is_incomplete && std::fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    });
     removed
+}
+
+/// Find a file with the given name anywhere under `dir`, up to `max_depth` levels deep.
+pub fn find_file_named(dir: &Path, name: &str, max_depth: u8) -> Option<PathBuf> {
+    let mut found = None;
+    walk_files(dir, max_depth, &mut |path, _| {
+        if found.is_none() && path.file_name().and_then(|n| n.to_str()) == Some(name) {
+            found = Some(path.to_path_buf());
+        }
+    });
+    found
 }
 
 /// Look up an executable on `PATH`.
@@ -323,5 +327,37 @@ mod tests {
         let p = Paths::at("/tmp/neutrino-test");
         assert_eq!(p.pid_file(8000), PathBuf::from("/tmp/neutrino-test/fermion/studio/server.pid"));
         assert_eq!(p.pid_file(8008), PathBuf::from("/tmp/neutrino-test/fermion/studio/server_8008.pid"));
+    }
+
+    #[test]
+    fn find_file_named_respects_depth() {
+        let dir = std::env::temp_dir().join(format!("neutrino-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a").join("b")).unwrap();
+        std::fs::write(dir.join("a").join("b").join("uv"), b"x").unwrap();
+        assert!(find_file_named(&dir, "uv", 6).is_some());
+        assert!(find_file_named(&dir, "uv", 0).is_none());
+        assert!(find_file_named(&dir, "missing", 6).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weights_require_valid_magic_header() {
+        let dir = std::env::temp_dir().join(format!("neutrino-magic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::at(&dir);
+        let models = paths.models_dir();
+        std::fs::create_dir_all(&models).unwrap();
+        let main = models.join(main_weight_names()[0]);
+        std::fs::write(&main, b"not-magic").unwrap();
+        assert!(!weights_present(&paths));
+        let mut valid = magic_for(main_weight_names()[0]).to_vec();
+        valid.extend_from_slice(b"rest");
+        std::fs::write(&main, valid).unwrap();
+        assert!(weights_present(&paths));
+        let draft = models.join(draft_weight_names()[0]);
+        std::fs::write(&draft, magic_for(draft_weight_names()[0])).unwrap();
+        assert!(draft_present(&paths));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

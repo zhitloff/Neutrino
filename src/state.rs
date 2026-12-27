@@ -8,8 +8,8 @@ use crate::backend::Backend;
 use crate::config::{Config, Ctx, Effort, parse_port};
 use crate::paths::Paths;
 use crate::protocol::{
-    BenchmarkOk, Command, Event, SpeedSample, Stage, StageStatus, clip_line, format_bytes,
-    format_gb, format_rate,
+    BenchmarkOk, Command, Event, SpeedSample, Stage, StageStatus, WEIGHTS_ON_DISK, clip_line,
+    format_bytes, format_gb, format_rate,
 };
 
 #[derive(Clone, Debug)]
@@ -187,14 +187,11 @@ impl State {
             stage.detail.clear();
         }
         if self.deps_installed {
-            self.stages[Stage::Runtime.index()].status = StageStatus::Done;
-            self.stages[Stage::Runtime.index()].detail = "uv и Python 3.12 готовы".into();
-            self.stages[Stage::Package.index()].status = StageStatus::Done;
-            self.stages[Stage::Package.index()].detail = "fermion-research установлен".into();
+            self.set_stage_done(Stage::Runtime, Stage::Runtime.done_detail());
+            self.set_stage_done(Stage::Package, Stage::Package.done_detail());
         }
         if self.weights_ready {
-            self.stages[Stage::Weights.index()].status = StageStatus::Done;
-            self.stages[Stage::Weights.index()].detail = "Веса уже на диске".into();
+            self.set_stage_done(Stage::Weights, WEIGHTS_ON_DISK);
         }
         self.reset_speed();
         self.backend.send(Command::Setup);
@@ -295,12 +292,26 @@ impl State {
         tx.wake_after(Duration::from_millis(2300));
     }
 
+    fn stage_mut(&mut self, stage: Stage) -> &mut StageInfo {
+        &mut self.stages[stage.index()]
+    }
+
+    fn set_stage_done(&mut self, stage: Stage, detail: impl Into<String>) {
+        let info = self.stage_mut(stage);
+        info.status = StageStatus::Done;
+        info.detail = detail.into();
+    }
+
+    fn reset_benchmarking(&mut self) {
+        self.benchmarking = false;
+        self.bench_pending = None;
+    }
+
     fn reset_speed(&mut self) {
         self.speed = None;
         self.history.clear();
         self.requests = 0;
-        self.benchmarking = false;
-        self.bench_pending = None;
+        self.reset_benchmarking();
     }
 
     fn push_speed(&mut self, sample: SpeedSample) {
@@ -320,209 +331,227 @@ impl State {
 
     pub fn apply_event(&mut self, event: Event, now: f64, tx: &mut Tx) {
         match event {
-            Event::Log(line) => {
-                self.logs.push(line);
-                if self.logs.len() > 400 {
-                    self.logs.drain(..100);
-                }
-            }
+            Event::Log(line) => self.on_log(line),
             Event::InstallChecked {
                 deps,
                 weights,
                 bytes,
-            } => {
-                self.deps_installed = deps;
-                self.weights_ready = weights;
-                self.model_bytes = bytes;
-                if deps {
-                    let runtime = &mut self.stages[Stage::Runtime.index()];
-                    if runtime.status == StageStatus::Pending {
-                        runtime.status = StageStatus::Done;
-                        runtime.detail = "uv и Python 3.12 готовы".into();
-                    }
-                    let package = &mut self.stages[Stage::Package.index()];
-                    if package.status == StageStatus::Pending {
-                        package.status = StageStatus::Done;
-                        package.detail = "fermion-research установлен".into();
-                    }
-                }
-                if weights {
-                    let w = &mut self.stages[Stage::Weights.index()];
-                    if w.status == StageStatus::Pending {
-                        w.status = StageStatus::Done;
-                        w.detail = "Веса уже на диске".into();
-                    }
-                    let l = &mut self.stages[Stage::Launch.index()];
-                    if l.status == StageStatus::Pending {
-                        l.status = StageStatus::Done;
-                        l.detail.clear();
-                    }
-                }
-                self.installed = deps && weights;
-            }
+            } => self.on_install_checked(deps, weights, bytes),
             Event::Stage {
                 stage,
                 status,
                 detail,
-            } => {
-                let info = &mut self.stages[stage.index()];
-                info.status = status;
-                if status == StageStatus::Pending {
-                    info.detail.clear();
-                } else if let Some(detail) = detail {
-                    info.detail = detail;
-                }
-            }
+            } => self.on_stage(stage, status, detail),
             Event::ModelProgress {
                 bytes,
                 total,
                 speed_bps,
-            } => {
-                self.model_bytes = bytes;
-                self.model_total = total;
-                self.model_speed_bps = speed_bps;
-                let info = &mut self.stages[Stage::Weights.index()];
-                if info.status != StageStatus::Done {
-                    info.status = StageStatus::Running;
-                    info.detail = match total {
-                        Some(total) => format!(
-                            "{} из {} ГБ · {}",
-                            format_gb(bytes),
-                            format_gb(total),
-                            format_rate(speed_bps)
-                        ),
-                        None => format!("{} · {}", format_bytes(bytes), format_rate(speed_bps)),
-                    };
-                }
-            }
-            Event::ServiceStarting { downloading } => {
-                self.service = Service::Starting { downloading };
-                self.reset_speed();
-                self.bench_error = None;
-                if !self.installed {
-                    self.setup_active = true;
-                    if downloading {
-                        let w = &mut self.stages[Stage::Weights.index()];
-                        if w.status != StageStatus::Done {
-                            w.status = StageStatus::Running;
-                            if w.detail.is_empty() {
-                                w.detail = "Ожидание потока данных…".into();
-                            }
-                        }
-                        let l = &mut self.stages[Stage::Launch.index()];
-                        l.status = StageStatus::Pending;
-                        l.detail.clear();
-                    } else {
-                        let w = &mut self.stages[Stage::Weights.index()];
-                        w.status = StageStatus::Done;
-                        w.detail = "Веса уже на диске".into();
-                        let l = &mut self.stages[Stage::Launch.index()];
-                        l.status = StageStatus::Running;
-                        l.detail = "Загрузка модели в память…".into();
-                    }
-                }
-            }
-            Event::ServiceRunning { owned } => {
-                let was_setup = self.setup_active || !self.installed;
-                self.service = Service::Running { owned };
-                self.installed = true;
-                self.setup_active = false;
-                self.deps_installed = true;
-                self.weights_ready = true;
-                for stage in Stage::ALL {
-                    let info = &mut self.stages[stage.index()];
+            } => self.on_model_progress(bytes, total, speed_bps),
+            Event::ServiceStarting { downloading } => self.on_service_starting(downloading),
+            Event::ServiceRunning { owned } => self.on_service_running(owned, now, tx),
+            Event::ServiceStopping => self.on_service_stopping(),
+            Event::ServiceStopped => self.on_service_stopped(),
+            Event::SetupFinished => self.on_setup_finished(now, tx),
+            Event::ServiceFailed(message) => self.on_service_failed(message),
+            Event::Speed(sample) => self.on_speed(sample, now, tx),
+            Event::BenchmarkDone(Ok(ok)) => self.on_benchmark_ok(ok, now, tx),
+            Event::BenchmarkDone(Err(message)) => self.on_benchmark_err(message),
+        }
+    }
+
+    fn on_log(&mut self, line: String) {
+        self.logs.push(line);
+        if self.logs.len() > 400 {
+            self.logs.drain(..100);
+        }
+    }
+
+    fn on_install_checked(&mut self, deps: bool, weights: bool, bytes: u64) {
+        self.deps_installed = deps;
+        self.weights_ready = weights;
+        self.model_bytes = bytes;
+        if deps {
+            for stage in [Stage::Runtime, Stage::Package] {
+                let info = self.stage_mut(stage);
+                if info.status == StageStatus::Pending {
                     info.status = StageStatus::Done;
+                    info.detail = stage.done_detail().into();
                 }
-                self.stages[Stage::Weights.index()].detail = "Веса загружены".into();
-                self.stages[Stage::Launch.index()].detail = "Сервер готов".into();
-                if was_setup {
-                    self.show_toast("Первый запуск завершён — сервер работает", now, tx);
-                }
-            }
-            Event::ServiceStopping => {
-                self.service = Service::Stopping;
-            }
-            Event::ServiceStopped => {
-                self.service = Service::Stopped;
-                self.setup_active = false;
-                self.benchmarking = false;
-                self.bench_pending = None;
-                if !self.installed {
-                    let w = &mut self.stages[Stage::Weights.index()];
-                    if w.status == StageStatus::Running {
-                        w.status = StageStatus::Pending;
-                        w.detail = "Загрузка приостановлена".into();
-                    }
-                    let l = &mut self.stages[Stage::Launch.index()];
-                    if matches!(l.status, StageStatus::Running | StageStatus::Done) {
-                        l.status = StageStatus::Pending;
-                        l.detail.clear();
-                    }
-                }
-            }
-            Event::SetupFinished => {
-                self.installed = true;
-                self.deps_installed = true;
-                self.weights_ready = true;
-                self.setup_active = false;
-                self.service = Service::Stopped;
-                self.benchmarking = false;
-                self.bench_pending = None;
-                if let Some(total) = self.model_total {
-                    self.model_bytes = total;
-                }
-                for stage in Stage::ALL {
-                    let info = &mut self.stages[stage.index()];
-                    info.status = StageStatus::Done;
-                    info.detail.clear();
-                }
-                self.stages[Stage::Runtime.index()].detail = "uv и Python 3.12 готовы".into();
-                self.stages[Stage::Package.index()].detail = "fermion-research установлен".into();
-                self.stages[Stage::Weights.index()].detail = "Веса загружены".into();
-                self.stages[Stage::Launch.index()].status = StageStatus::Pending;
-                self.show_toast(
-                    "Загрузка завершена — нажмите «Запустить сервис»",
-                    now,
-                    tx,
-                );
-            }
-            Event::ServiceFailed(message) => {
-                self.service = Service::Failed(message.clone());
-                self.setup_active = false;
-                self.benchmarking = false;
-                self.bench_pending = None;
-                let failed_mark = clip_line(&message, 150);
-                if let Some(stage) = self
-                    .stages
-                    .iter_mut()
-                    .find(|stage| stage.status == StageStatus::Running)
-                {
-                    stage.status = StageStatus::Failed;
-                    stage.detail = failed_mark;
-                }
-            }
-            Event::Speed(sample) => {
-                self.push_speed(sample);
-                if let Some((_, _)) = self.bench_pending.take() {
-                    let tps = self.speed.as_ref().map(|s| s.tps).unwrap_or(0.0);
-                    self.show_toast(format!("Замер скорости: {tps:.1} ток/с"), now, tx);
-                }
-            }
-            Event::BenchmarkDone(Ok(ok)) => {
-                self.benchmarking = false;
-                let fresh = self.requests > self.bench_mark && self.speed.is_some();
-                if fresh {
-                    let tps = self.speed.as_ref().map(|s| s.tps).unwrap_or(0.0);
-                    self.show_toast(format!("Замер скорости: {tps:.1} ток/с"), now, tx);
-                } else {
-                    self.bench_pending = Some((ok, now));
-                }
-            }
-            Event::BenchmarkDone(Err(message)) => {
-                self.benchmarking = false;
-                self.bench_error = Some(message);
             }
         }
+        if weights {
+            let w = self.stage_mut(Stage::Weights);
+            if w.status == StageStatus::Pending {
+                w.status = StageStatus::Done;
+                w.detail = WEIGHTS_ON_DISK.into();
+            }
+            let l = self.stage_mut(Stage::Launch);
+            if l.status == StageStatus::Pending {
+                l.status = StageStatus::Done;
+                l.detail.clear();
+            }
+        }
+        self.installed = deps && weights;
+    }
+
+    fn on_stage(&mut self, stage: Stage, status: StageStatus, detail: Option<String>) {
+        let info = self.stage_mut(stage);
+        info.status = status;
+        if status == StageStatus::Pending {
+            info.detail.clear();
+        } else if let Some(detail) = detail {
+            info.detail = detail;
+        }
+    }
+
+    fn on_model_progress(&mut self, bytes: u64, total: Option<u64>, speed_bps: f64) {
+        self.model_bytes = bytes;
+        self.model_total = total;
+        self.model_speed_bps = speed_bps;
+        let info = self.stage_mut(Stage::Weights);
+        if info.status != StageStatus::Done {
+            info.status = StageStatus::Running;
+            info.detail = match total {
+                Some(total) => format!(
+                    "{} из {} ГБ · {}",
+                    format_gb(bytes),
+                    format_gb(total),
+                    format_rate(speed_bps)
+                ),
+                None => format!("{} · {}", format_bytes(bytes), format_rate(speed_bps)),
+            };
+        }
+    }
+
+    fn on_service_starting(&mut self, downloading: bool) {
+        self.service = Service::Starting { downloading };
+        self.reset_speed();
+        self.bench_error = None;
+        if self.installed {
+            return;
+        }
+        self.setup_active = true;
+        if downloading {
+            let w = self.stage_mut(Stage::Weights);
+            if w.status != StageStatus::Done {
+                w.status = StageStatus::Running;
+                if w.detail.is_empty() {
+                    w.detail = "Ожидание потока данных…".into();
+                }
+            }
+            let l = self.stage_mut(Stage::Launch);
+            l.status = StageStatus::Pending;
+            l.detail.clear();
+        } else {
+            self.set_stage_done(Stage::Weights, WEIGHTS_ON_DISK);
+            let l = self.stage_mut(Stage::Launch);
+            l.status = StageStatus::Running;
+            l.detail = "Загрузка модели в память…".into();
+        }
+    }
+
+    fn on_service_running(&mut self, owned: bool, now: f64, tx: &mut Tx) {
+        let was_setup = self.setup_active || !self.installed;
+        self.service = Service::Running { owned };
+        self.installed = true;
+        self.setup_active = false;
+        self.deps_installed = true;
+        self.weights_ready = true;
+        for stage in Stage::ALL {
+            self.stage_mut(stage).status = StageStatus::Done;
+        }
+        self.set_stage_done(Stage::Weights, Stage::Weights.done_detail());
+        self.set_stage_done(Stage::Launch, Stage::Launch.done_detail());
+        if was_setup {
+            self.show_toast("Первый запуск завершён — сервер работает", now, tx);
+        }
+    }
+
+    fn on_service_stopping(&mut self) {
+        self.service = Service::Stopping;
+    }
+
+    fn on_service_stopped(&mut self) {
+        self.service = Service::Stopped;
+        self.setup_active = false;
+        self.reset_benchmarking();
+        if !self.installed {
+            let w = self.stage_mut(Stage::Weights);
+            if w.status == StageStatus::Running {
+                w.status = StageStatus::Pending;
+                w.detail = "Загрузка приостановлена".into();
+            }
+            let l = self.stage_mut(Stage::Launch);
+            if matches!(l.status, StageStatus::Running | StageStatus::Done) {
+                l.status = StageStatus::Pending;
+                l.detail.clear();
+            }
+        }
+    }
+
+    fn on_setup_finished(&mut self, now: f64, tx: &mut Tx) {
+        self.installed = true;
+        self.deps_installed = true;
+        self.weights_ready = true;
+        self.setup_active = false;
+        self.service = Service::Stopped;
+        self.reset_benchmarking();
+        if let Some(total) = self.model_total {
+            self.model_bytes = total;
+        }
+        for stage in Stage::ALL {
+            let info = self.stage_mut(stage);
+            info.status = StageStatus::Done;
+            info.detail.clear();
+        }
+        self.set_stage_done(Stage::Runtime, Stage::Runtime.done_detail());
+        self.set_stage_done(Stage::Package, Stage::Package.done_detail());
+        self.set_stage_done(Stage::Weights, Stage::Weights.done_detail());
+        self.stage_mut(Stage::Launch).status = StageStatus::Pending;
+        self.show_toast(
+            "Загрузка завершена — нажмите «Запустить сервис»",
+            now,
+            tx,
+        );
+    }
+
+    fn on_service_failed(&mut self, message: String) {
+        self.service = Service::Failed(message.clone());
+        self.setup_active = false;
+        self.reset_benchmarking();
+        let failed_mark = clip_line(&message, 150);
+        if let Some(stage) = self
+            .stages
+            .iter_mut()
+            .find(|stage| stage.status == StageStatus::Running)
+        {
+            stage.status = StageStatus::Failed;
+            stage.detail = failed_mark;
+        }
+    }
+
+    fn on_speed(&mut self, sample: SpeedSample, now: f64, tx: &mut Tx) {
+        self.push_speed(sample);
+        if self.bench_pending.take().is_some() {
+            let tps = self.speed.as_ref().map(|s| s.tps).unwrap_or(0.0);
+            self.show_toast(format!("Замер скорости: {tps:.1} ток/с"), now, tx);
+        }
+    }
+
+    fn on_benchmark_ok(&mut self, ok: BenchmarkOk, now: f64, tx: &mut Tx) {
+        self.benchmarking = false;
+        let fresh = self.requests > self.bench_mark && self.speed.is_some();
+        if fresh {
+            let tps = self.speed.as_ref().map(|s| s.tps).unwrap_or(0.0);
+            self.show_toast(format!("Замер скорости: {tps:.1} ток/с"), now, tx);
+        } else {
+            self.bench_pending = Some((ok, now));
+        }
+    }
+
+    fn on_benchmark_err(&mut self, message: String) {
+        self.benchmarking = false;
+        self.bench_error = Some(message);
     }
 }
 

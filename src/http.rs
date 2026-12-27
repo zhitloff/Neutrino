@@ -234,4 +234,14 @@ mod tests {
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, "hello world");
     }
+
+    #[test]
+    fn reads_a_chunked_response() {
+        let port = serve_once(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+        );
+        let resp = request(port, "GET", "/", None, Duration::from_secs(2)).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, "hello world");
+    }
 }
