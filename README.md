@@ -4,6 +4,10 @@
 локального запуска LLM **Neutrino-2** от Fermion Research (рантайм `fermion-research`,
 OpenAI-совместимый сервер `fermion serve neutrino-2`).
 
+- Страница модели: https://huggingface.co/FermionResearch/Neutrino-2
+- Документация: https://www.fermionresearch.com/docs/quickstart/
+- Статья: [Neutrino-2 (PDF)](INFO/Neutrino-2_article.pdf)
+
 ![Интерфейс Neutrino](docs/preview.png)
 
 Первая установка (загрузка компонентов и весов):
@@ -57,7 +61,7 @@ cargo test                   # модульные + UI-тесты (headless)
 
 ### Дистрибутив macOS (DMG)
 
-Готовый образ лежит в `dist/Neutrino-0.2.1-macos-aarch64.dmg` (Apple Silicon, macOS 26+).
+Готовый образ лежит в `dist/Neutrino-0.2.2-macos-aarch64.dmg` (Apple Silicon, macOS 26+).
 Внутри — `Neutrino.app` с иконкой, `Info.plist` и ad-hoc подписью, а рядом ярлык папки
 **Applications** (`/Applications`): откройте DMG и перетащите `Neutrino.app` на этот ярлык.
 Окно DMG уже размечено (приложение слева, Applications справа). Так как сертификат Developer ID
@@ -68,7 +72,7 @@ cargo test                   # модульные + UI-тесты (headless)
 
 ```sh
 rune bundle --format app     # → target/bundle/Neutrino.app (настройки в rune.toml)
-scripts/make-dmg.sh          # → dist/Neutrino-0.2.1-macos-aarch64.dmg
+scripts/make-dmg.sh          # → dist/Neutrino-0.2.2-macos-aarch64.dmg
 scripts/make-dmg.sh --rebuild  # то же самое, но сначала пересобрать бинарник и .app
 ```
 
