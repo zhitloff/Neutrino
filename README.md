@@ -45,7 +45,8 @@ OpenAI-совместимый сервер `fermion serve neutrino-2`).
 - macOS 26+ на Apple Silicon (Neutrino-2 в Fermion Runtime рассчитан на Apple Metal 4;
   на NVIDIA-машинах имена весов другие — приложение берёт их из того же рантайма).
 - ~6 ГБ свободного места на диске (среда + веса) и интернет при первом запуске.
-- Для сборки: Rust 1.85+ (edition 2024) и Xcode Command Line Tools.
+- Для сборки: Rust 1.85+ (edition 2024); на macOS — Xcode Command Line Tools, на Windows —
+  MSVC Build Tools.
 
 ## Сборка и запуск
 
@@ -59,9 +60,29 @@ cargo test                   # модульные + UI-тесты (headless)
 `fermion-research` и веса Neutrino-2. По завершении сервер сам не запускается — нажмите
 «Запустить сервис».
 
+### Дистрибутив Windows
+
+Готовые сборки лежат в `dist/`:
+
+- `Neutrino-0.2.5-windows-x86_64-setup.exe` — установщик (ставит приложение в
+  `%LOCALAPPDATA%\Programs\Neutrino`, создаёт ярлык в меню «Пуск», поддерживает
+  `--install-windows`, `--uninstall`);
+- `Neutrino-0.2.5-windows-x86_64.zip` — портативная сборка (`neutrino.exe` с иконкой);
+- `Neutrino-0.2.5-windows-x86_64.bundle.json` — контрольные суммы артефактов.
+
+Пересобрать Windows-дистрибутив:
+
+```powershell
+rune bundle --format win-zip,win-setup
+```
+
+Все дочерние процессы (скачивание `uv`, Python 3.12, `fermion-research` и весов, запуск
+`fermion serve`, `curl`, `tar`, `taskkill`) на Windows создаются с флагом
+`CREATE_NO_WINDOW`, поэтому терминальные окна не открываются.
+
 ### Дистрибутив macOS (DMG)
 
-Готовый образ лежит в `dist/Neutrino-0.2.3-macos-aarch64.dmg` (Apple Silicon, macOS 26+).
+Готовый образ лежит в `dist/Neutrino-0.2.4-macos-aarch64.dmg` (Apple Silicon, macOS 26+).
 Внутри — `Neutrino.app` с иконкой, `Info.plist` и ad-hoc подписью, а рядом ярлык папки
 **Applications** (`/Applications`): откройте DMG и перетащите `Neutrino.app` на этот ярлык.
 Окно DMG уже размечено (приложение слева, Applications справа). Так как сертификат Developer ID

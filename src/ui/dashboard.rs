@@ -337,13 +337,21 @@ pub(super) fn download_progress(s: &State, t: Theme) -> El {
         ),
         None => format_bytes(s.model_bytes),
     };
-    let mut right = format!("{:.0}%", frac * 100.0);
+    let mut right = match s.model_total {
+        Some(_) => format!("{:.0}%", frac * 100.0),
+        None => String::new(),
+    };
     if s.model_speed_bps > 1.0 {
-        right.push_str(" · ");
+        if !right.is_empty() {
+            right.push_str(" · ");
+        }
         right.push_str(&format_rate(s.model_speed_bps));
     }
     if let Some(eta) = s.eta_seconds() {
-        right.push_str(&format!(" · осталось ~{}", format_eta(eta)));
+        if !right.is_empty() {
+            right.push_str(" · ");
+        }
+        right.push_str(&format!("осталось ~{}", format_eta(eta)));
     }
     col()
         .key("download-progress")

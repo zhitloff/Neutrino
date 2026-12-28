@@ -76,9 +76,10 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "neutrino"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "rune",
+ "rune-update",
  "serde_json",
 ]
 
@@ -594,6 +595,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-sha"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
+
+[[package]]
 name = "rune-shape"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
@@ -774,6 +780,18 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "rune-update"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
+dependencies = [
+ "rune-core",
+ "rune-deflate",
+ "rune-json",
+ "rune-sha",
+ "rune-win32",
 ]
 
 [[package]]

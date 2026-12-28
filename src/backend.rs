@@ -386,7 +386,7 @@ if not model or not spec:
     sys.exit("не удалось скачать веса модели")
 print("Веса модели загружены.")
 "#;
-        let mut cmd = Process::new(&python);
+        let mut cmd = hidden_command(&python);
         cmd.arg("-c")
             .arg(script)
             .env("FERMION_HOME", self.paths.fermion_home())
@@ -530,22 +530,23 @@ print("Веса модели загружены.")
     }
 
     fn download_uv(&self) -> Result<PathBuf, String> {
-        let triple = match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("macos", "aarch64") => "aarch64-apple-darwin",
-            ("macos", "x86_64") => "x86_64-apple-darwin",
-            ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
-            ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        let (triple, extension, tar_flag) = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", "aarch64") => ("aarch64-apple-darwin", "tar.gz", "-xzf"),
+            ("macos", "x86_64") => ("x86_64-apple-darwin", "tar.gz", "-xzf"),
+            ("linux", "aarch64") => ("aarch64-unknown-linux-gnu", "tar.gz", "-xzf"),
+            ("linux", "x86_64") => ("x86_64-unknown-linux-gnu", "tar.gz", "-xzf"),
+            ("windows", "x86_64") => ("x86_64-pc-windows-msvc", "zip", "-xf"),
+            ("windows", "aarch64") => ("aarch64-pc-windows-msvc", "zip", "-xf"),
             _ => return Err("нет готовой сборки uv для этой платформы".into()),
         };
-        let url = format!(
-            "https://github.com/astral-sh/uv/releases/latest/download/uv-{triple}.tar.gz"
-        );
+        let filename = format!("uv-{triple}.{extension}");
+        let url = format!("https://github.com/astral-sh/uv/releases/latest/download/{filename}");
         let downloads = self.paths.downloads_dir();
         std::fs::create_dir_all(&downloads)
             .map_err(|e| format!("не удалось создать {}: {e}", downloads.display()))?;
-        let archive = downloads.join(format!("uv-{triple}.tar.gz"));
+        let archive = downloads.join(&filename);
 
-        let mut curl = Process::new("curl");
+        let mut curl = hidden_command("curl");
         curl.args([
             "-fL",
             "--retry",
@@ -567,15 +568,16 @@ print("Веса модели загружены.")
         let _ = std::fs::remove_dir_all(&extract);
         std::fs::create_dir_all(&extract)
             .map_err(|e| format!("не удалось создать {}: {e}", extract.display()))?;
-        let mut tar = Process::new("tar");
-        tar.arg("-xzf").arg(&archive).arg("-C").arg(&extract);
+        let mut tar = hidden_command("tar");
+        tar.arg(tar_flag).arg(&archive).arg("-C").arg(&extract);
         let mut tar_error = String::new();
         run_streaming(&mut tar, |line| tar_error = line.to_string())
             .map_err(|e| join_error(e, &tar_error))?;
 
-        let mut uv_file = extract.join(format!("uv-{triple}")).join("uv");
+        let uv_name = if cfg!(windows) { "uv.exe" } else { "uv" };
+        let mut uv_file = extract.join(format!("uv-{triple}")).join(uv_name);
         if !uv_file.is_file() {
-            uv_file = paths::find_file_named(&extract, "uv", 6)
+            uv_file = paths::find_file_named(&extract, uv_name, 6)
                 .ok_or_else(|| "в архиве uv не найден бинарник".to_string())?;
         }
         std::fs::create_dir_all(self.paths.bin_dir())
@@ -607,7 +609,7 @@ print("Веса модели загружены.")
         if let Some(parent) = venv.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let mut cmd = Process::new(uv);
+        let mut cmd = hidden_command(uv);
         cmd.arg("venv")
             .arg("--python")
             .arg("3.12")
@@ -650,7 +652,7 @@ print("Веса модели загружены.")
             detail: Some("Установка fermion-research (около 0,85 ГБ)…".into()),
         });
         self.log("Устанавливаем пакет fermion-research…");
-        let mut cmd = Process::new(uv);
+        let mut cmd = hidden_command(uv);
         cmd.arg("pip")
             .arg("install")
             .arg("--python")
@@ -700,7 +702,7 @@ print("Веса модели загружены.")
         }
         self.emit(Event::ServiceStarting { downloading });
 
-        let mut cmd = Process::new(&fermion);
+        let mut cmd = hidden_command(&fermion);
         cmd.arg("serve")
             .arg("neutrino-2")
             .arg("--port")
@@ -896,6 +898,23 @@ print("Веса модели загружены.")
     }
 }
 
+/// Create a child process that never opens a console window on Windows.
+///
+/// The GUI process has no console of its own, so Windows would otherwise allocate
+/// a visible one for every console child (curl, tar, uv, python, fermion) and for
+/// the processes those spawn. `CREATE_NO_WINDOW` gives the child an invisible
+/// console that its descendants inherit.
+fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Process {
+    let mut cmd = Process::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Spawn background line readers for the child's stdout and stderr.
 fn spawn_output(child: &mut Child) -> Output {
     let (lines_tx, lines_rx) = mpsc::channel::<String>();
@@ -1084,7 +1103,7 @@ fn spawn_line_reader<R: Read + Send + 'static>(mut reader: R, tx: Sender<String>
 
 #[cfg(unix)]
 fn signal_pid(pid: u32, signal: &str) {
-    let _ = Process::new("kill")
+    let _ = hidden_command("kill")
         .arg(format!("-{signal}"))
         .arg(pid.to_string())
         .stdout(Stdio::null())
@@ -1094,7 +1113,7 @@ fn signal_pid(pid: u32, signal: &str) {
 
 #[cfg(windows)]
 fn signal_pid(pid: u32, _signal: &str) {
-    let _ = Process::new("taskkill")
+    let _ = hidden_command("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1103,7 +1122,7 @@ fn signal_pid(pid: u32, _signal: &str) {
 
 #[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
-    Process::new("kill")
+    hidden_command("kill")
         .arg("-0")
         .arg(pid.to_string())
         .stdout(Stdio::null())

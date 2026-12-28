@@ -2,7 +2,7 @@
 
 use rune::{El, TextStyle, Tx, col, row, text};
 
-use crate::protocol::{Stage, StageStatus, clip_line};
+use crate::protocol::{Stage, StageStatus, clip_line, format_bytes};
 use crate::state::{Service, State};
 use crate::theme::{HERO, H2, SMALL, TINY, Theme};
 
@@ -235,7 +235,6 @@ fn stage_row(s: &State, t: Theme, stage: Stage, index: usize) -> El {
 
     let show_progress = stage == Stage::Weights
         && info.status == StageStatus::Running
-        && s.model_total.is_some()
         && s.setup_active;
     if show_progress {
         text_col = text_col.child(download_progress(s, t));
@@ -262,7 +261,10 @@ fn stage_row(s: &State, t: Theme, stage: Stage, index: usize) -> El {
         StageStatus::Failed => ("Ошибка", t.danger),
     };
     let right = if show_progress {
-        format!("{:.0}%", s.weights_fraction() * 100.0)
+        match s.model_total {
+            Some(_) => format!("{:.0}%", s.weights_fraction() * 100.0),
+            None => format_bytes(s.model_bytes),
+        }
     } else {
         status_label.to_string()
     };

@@ -26,7 +26,26 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     ui::view(s, cx)
 }
 
+#[cfg(windows)]
+fn handle_windows_installer() {
+    use rune_update::win_install::{ProductSpec, cli::run_if_asked_with_product};
+
+    run_if_asked_with_product(
+        || {
+            Some(ProductSpec::new(
+                "Neutrino",
+                "dev.neutrino.launcher",
+                "neutrino.exe",
+                env!("CARGO_PKG_VERSION"),
+            ))
+        },
+        || Some(paths::Paths::detect().root),
+    );
+}
+
 fn main() {
+    #[cfg(windows)]
+    handle_windows_installer();
     rune::prewarm_gpu();
     rune::set_app_id("dev.neutrino.launcher");
     let _ = rune::set_app_icon(include_bytes!("../assets/icon.png").to_vec());
