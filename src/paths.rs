@@ -25,7 +25,7 @@ impl Paths {
                 };
             }
         }
-        let root = platform_data_dir().join("Neutrino");
+        let root = home_dir().join(".neutrino");
         Paths { root }
     }
 
@@ -110,31 +110,6 @@ fn home_dir() -> PathBuf {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
-}
-
-#[cfg(target_os = "macos")]
-fn platform_data_dir() -> PathBuf {
-    home_dir()
-        .join("Library")
-        .join("Application Support")
-}
-
-#[cfg(target_os = "windows")]
-fn platform_data_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"))
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn platform_data_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        let xdg = PathBuf::from(xdg);
-        if xdg.is_absolute() {
-            return xdg;
-        }
-    }
-    home_dir().join(".local").join("share")
 }
 
 pub fn is_apple_silicon() -> bool {

@@ -1,6 +1,6 @@
 [package]
 name = "neutrino"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 description = "Neutrino — desktop launcher for the Fermion Research Neutrino-2 local LLM"
 license = "MIT"

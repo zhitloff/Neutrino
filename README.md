@@ -72,7 +72,7 @@ cargo test                   # модульные + UI-тесты (headless)
 
 ```sh
 rune bundle --format app     # → target/bundle/Neutrino.app (настройки в rune.toml)
-scripts/make-dmg.sh          # → dist/Neutrino-0.2.3-macos-aarch64.dmg
+scripts/make-dmg.sh          # → dist/Neutrino-0.2.4-macos-aarch64.dmg
 scripts/make-dmg.sh --rebuild  # то же самое, но сначала пересобрать бинарник и .app
 ```
 
@@ -81,12 +81,11 @@ scripts/make-dmg.sh --rebuild  # то же самое, но сначала пе�
 
 ### Где хранятся данные
 
-Всё изолировано в каталоге приложения:
-`~/Library/Application Support/Neutrino` (macOS), `~/.local/share/Neutrino` (Linux).
+Всё изолировано в каталоге приложения: `~/.neutrino` (на всех платформах).
 Системный Python и глобальные каталоги не затрагиваются.
 
 ```
-Neutrino/
+.neutrino/
 ├── bin/uv                 # скачанный менеджер пакетов uv
 ├── python/                # Python 3.12, установленный uv
 ├── venv/                  # виртуальное окружение с fermion-research
@@ -101,7 +100,7 @@ Neutrino/
 готовой установки). Чтобы переиспользовать уже скачанную модель, достаточно указать
 `NEUTRINO_DATA_DIR` на подготовленный каталог или положить веса в `fermion/models`.
 
-Полностью удалить приложение вместе с моделью: `rm -rf ~/Library/Application\ Support/Neutrino`.
+Полностью удалить приложение вместе с моделью: `rm -rf ~/.neutrino`.
 
 ## Подключение клиентов
 

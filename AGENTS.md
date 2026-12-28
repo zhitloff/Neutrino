@@ -12,8 +12,7 @@ Neutrino — десктопное приложение на Rust + Rune для �
 - `INFO/` — справочные материалы по оригинальной установке Fermion/Neutrino-2 (не изменять без нужды).
 - `assets/icon.png` — иконка приложения; `docs/` — скриншоты для README; `dist/` — готовый DMG.
 - `rune.toml` — настройки `rune bundle`; `scripts/make-dmg.sh` — сборка DMG с ярлыком Applications.
-- Данные установленного приложения: `~/Library/Application Support/Neutrino`
-  (переопределяется `NEUTRINO_DATA_DIR`).
+- Данные установленного приложения: `~/.neutrino` (переопределяется `NEUTRINO_DATA_DIR`).
 
 ## Команды
 
